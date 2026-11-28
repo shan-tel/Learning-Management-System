@@ -1,20 +1,26 @@
+from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
-from typing import List
 from database import get_db
-from . import models, schemas 
+from . import models, schemas
 from authentication.oauth2 import get_current_user
-from typing import List
+from users import models as user_models
 
 router = APIRouter(prefix="/courses", tags=["Courses"])
+
 
 @router.post("/full", status_code=status.HTTP_201_CREATED)
 def create_full_course(
     course: schemas.FullCourseCreate,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: int = Depends(get_current_user),
 ):
-    if current_user.role not in ("instructor", "teacher"):
+    user = (
+        db.query(user_models.User)
+        .filter(user_models.User.id == current_user)
+        .first()
+    )
+    if not user or user.role not in ("instructor", "teacher"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only instructors can create courses.",
@@ -23,203 +29,405 @@ def create_full_course(
     new_course = models.Course(
         title=course.title,
         description=course.description,
+        image_url=course.image_url,
         pass_mark=course.pass_mark,
         total_marks=course.total_marks,
         sections_data=[s.model_dump() for s in course.sections],
         course_quiz=[q.model_dump() for q in course.course_quiz],
-        instructor_id=current_user.id,
+        instructor_id=user.id,
     )
     db.add(new_course)
     db.commit()
     db.refresh(new_course)
     return new_course
-#@router.post("/", response_model=schemas.CourseResponse, status_code=status.HTTP_201_CREATED)
+
+
 @router.post("/", response_model=schemas.CourseResponse, status_code=status.HTTP_201_CREATED)
-def create_course(course: schemas.CourseCreate, db: Session = Depends(get_db), current_user: int = Depends(get_current_user)):
-    
-    
+def create_course(
+    course: schemas.CourseCreate,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
     new_course = models.Course(
         title=course.title,
         description=course.description,
-        instructor_id=current_user  
+        instructor_id=current_user,
     )
-    
     db.add(new_course)
     db.commit()
     db.refresh(new_course)
-    
     return new_course
 
+
+@router.get("/")
+def get_all_courses(db: Session = Depends(get_db)):
+    results = (
+        db.query(models.Course, user_models.User)
+        .join(user_models.User, models.Course.instructor_id == user_models.User.id)
+        .all()
+    )
+
+    return [
+        {
+            "id": course.id,
+            "title": course.title,
+            "description": course.description,
+            "image": course.image_url,
+            "pass_mark": course.pass_mark,
+            "total_marks": course.total_marks,
+            "sections_count": len(course.sections_data) if course.sections_data else 0,
+            "instructor_id": instructor.id,
+            "instructor_name": instructor.full_name,
+            "instructor_picture": instructor.profile_picture,
+        }
+        for course, instructor in results
+    ]
+
+
 @router.get("/my-courses", response_model=List[schemas.CourseResponse])
-def get_my_enrolled_courses(db: Session = Depends(get_db), current_user: int = Depends(get_current_user)):
-    
-    
+def get_my_enrolled_courses(
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
     enrolled_courses = (
         db.query(models.Course)
         .join(models.Enrollment, models.Course.id == models.Enrollment.course_id)
         .filter(models.Enrollment.user_id == current_user)
         .all()
     )
-    
     return enrolled_courses
 
+
+@router.get("/instructor-courses")
+def get_instructor_courses(
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    user = (
+        db.query(user_models.User)
+        .filter(user_models.User.id == current_user)
+        .first()
+    )
+    if not user or user.role not in ("instructor", "teacher"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only instructors can access this dashboard.",
+        )
+
+    courses = (
+        db.query(models.Course)
+        .filter(models.Course.instructor_id == user.id)
+        .all()
+    )
+
+    result = []
+    for c in courses:
+        enrolled_count = (
+            db.query(models.Enrollment)
+            .filter(models.Enrollment.course_id == c.id)
+            .count()
+        )
+        result.append(
+            {
+                "id": c.id,
+                "title": c.title,
+                "description": c.description,
+                "image_url": c.image_url,
+                "pass_mark": c.pass_mark,
+                "total_marks": c.total_marks,
+                "sections_count": len(c.sections_data) if c.sections_data else 0,
+                "enrolled_count": enrolled_count,
+            }
+        )
+    return result
+
+
 @router.post("/{course_id}/sections", response_model=schemas.SectionResponse, status_code=status.HTTP_201_CREATED)
-def create_section(course_id: int, section: schemas.SectionCreate, db: Session = Depends(get_db), current_user: int = Depends(get_current_user)):
-    
+def create_section(
+    course_id: int,
+    section: schemas.SectionCreate,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
     course = db.query(models.Course).filter(models.Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
-        
+
     new_section = models.Section(
         title=section.title,
         content=section.content,
-        course_id=course_id
+        course_id=course_id,
     )
-    
     db.add(new_section)
     db.commit()
     db.refresh(new_section)
-    
     return new_section
 
+
 @router.post("/{section_id}/quizzes", response_model=schemas.QuizResponse, status_code=status.HTTP_201_CREATED)
-def create_quiz(section_id: int, quiz: schemas.QuizCreate, db: Session = Depends(get_db), current_user: int = Depends(get_current_user)):
-    
-   
+def create_quiz(
+    section_id: int,
+    quiz: schemas.QuizCreate,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
     section = db.query(models.Section).filter(models.Section.id == section_id).first()
     if not section:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Section not found")
-        
-   
+
     new_quiz = models.Quiz(
-        
         question_text=quiz.question_text,
         option_a=quiz.option_a,
         option_b=quiz.option_b,
         option_c=quiz.option_c,
         option_d=quiz.option_d,
         correct_answer=quiz.correct_answer,
-        section_id=section_id
+        section_id=section_id,
     )
-    
     db.add(new_quiz)
     db.commit()
     db.refresh(new_quiz)
-    
     return new_quiz
 
-@router.get("/", response_model=List[schemas.CourseResponse])
-def get_all_courses(db: Session = Depends(get_db)):
-    
-    courses = db.query(models.Course).all()
-    return courses
 
-@router.get("/{course_id}", response_model=schemas.CourseResponse)
+@router.get("/{course_id}")
 def get_course(course_id: int, db: Session = Depends(get_db)):
-    
     course = db.query(models.Course).filter(models.Course.id == course_id).first()
-    
     if not course:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
-        
-    return course
+
+    instructor = (
+        db.query(user_models.User)
+        .filter(user_models.User.id == course.instructor_id)
+        .first()
+    )
+    enrolled_count = (
+        db.query(models.Enrollment)
+        .filter(models.Enrollment.course_id == course.id)
+        .count()
+    )
+
+    # Strip correct_answer before sending questions to the browser
+    sanitized_sections = [
+        {
+            "title": sec.get("title", ""),
+            "content": sec.get("content", ""),
+            "quiz": [
+                {
+                    "question_text": q.get("question_text", ""),
+                    "options": q.get("options", []),
+                    "marks": q.get("marks", 0),
+                }
+                for q in sec.get("quiz", [])
+            ],
+        }
+        for sec in (course.sections_data or [])
+    ]
+
+    sanitized_final_quiz = [
+        {
+            "question_text": q.get("question_text", ""),
+            "options": q.get("options", []),
+            "marks": q.get("marks", 0),
+        }
+        for q in (course.course_quiz or [])
+    ]
+
+    return {
+        "id": course.id,
+        "title": course.title,
+        "description": course.description,
+        "image_url": course.image_url,
+        "pass_mark": course.pass_mark if course.pass_mark is not None else 50,
+        "total_marks": course.total_marks if course.total_marks is not None else 0,
+        "enrolled_count": enrolled_count,
+        "instructor": {
+            "id": instructor.id if instructor else course.instructor_id,
+            "full_name": instructor.full_name if instructor else "Instructor",
+            "username": instructor.username if instructor else "",
+            "official_title": instructor.official_title if instructor else "",
+            "profile_picture": instructor.profile_picture if instructor else None,
+        },
+        "sections": sanitized_sections,
+        "course_quiz": sanitized_final_quiz,
+    }
+
+
+@router.get("/{course_id}/enrollment-status")
+def check_enrollment_status(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    enrolled = (
+        db.query(models.Enrollment)
+        .filter(
+            models.Enrollment.course_id == course_id,
+            models.Enrollment.user_id == current_user,
+        )
+        .first()
+    )
+    return {"enrolled": enrolled is not None}
+
+
+@router.post("/{course_id}/grade")
+def grade_course_assessment(
+    course_id: int,
+    submission: schemas.CourseGradeSubmission,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    course = db.query(models.Course).filter(models.Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+
+    earned_marks = 0
+    total_possible = 0
+    section_results = {}
+    final_results = {}
+
+    for s_idx, sec in enumerate(course.sections_data or []):
+        for q_idx, q in enumerate(sec.get("quiz", [])):
+            key = f"{s_idx}-{q_idx}"
+            selected = submission.section_answers.get(key)
+            correct = int(q.get("correct_answer", 0))
+            marks = int(q.get("marks", 0))
+            total_possible += marks
+
+            is_correct = selected is not None and int(selected) == correct
+            if is_correct:
+                earned_marks += marks
+
+            section_results[key] = {
+                "selected": selected,
+                "correct_answer": correct,
+                "is_correct": is_correct,
+                "marks_earned": marks if is_correct else 0,
+                "marks_possible": marks,
+            }
+
+    for q_idx, q in enumerate(course.course_quiz or []):
+        key = str(q_idx)
+        selected = submission.final_answers.get(key)
+        correct = int(q.get("correct_answer", 0))
+        marks = int(q.get("marks", 0))
+        total_possible += marks
+
+        is_correct = selected is not None and int(selected) == correct
+        if is_correct:
+            earned_marks += marks
+
+        final_results[key] = {
+            "selected": selected,
+            "correct_answer": correct,
+            "is_correct": is_correct,
+            "marks_earned": marks if is_correct else 0,
+            "marks_possible": marks,
+        }
+
+    percentage = round((earned_marks / total_possible) * 100) if total_possible > 0 else 100
+    pass_mark = course.pass_mark if course.pass_mark is not None else 50
+    passed = percentage >= pass_mark
+
+    return {
+        "earned_marks": earned_marks,
+        "total_marks": total_possible,
+        "percentage": percentage,
+        "pass_mark": pass_mark,
+        "passed": passed,
+        "section_results": section_results,
+        "final_results": final_results,
+    }
+
 
 @router.post("/{course_id}/enroll", response_model=schemas.EnrollmentResponse, status_code=status.HTTP_201_CREATED)
-def enroll_in_course(course_id: int, db: Session = Depends(get_db), current_user: int = Depends(get_current_user)):
-    
-    
+def enroll_in_course(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
     course = db.query(models.Course).filter(models.Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
 
-    
-    existing_enrollment = db.query(models.Enrollment).filter(
-        models.Enrollment.course_id == course_id,
-        models.Enrollment.user_id == current_user
-    ).first()
-
+    existing_enrollment = (
+        db.query(models.Enrollment)
+        .filter(
+            models.Enrollment.course_id == course_id,
+            models.Enrollment.user_id == current_user,
+        )
+        .first()
+    )
     if existing_enrollment:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You are already enrolled in this course")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You are already enrolled in this course",
+        )
 
-    
     new_enrollment = models.Enrollment(
         user_id=current_user,
-        course_id=course_id
+        course_id=course_id,
     )
-    
     db.add(new_enrollment)
     db.commit()
     db.refresh(new_enrollment)
-    
     return new_enrollment
+
 
 @router.post("/quizzes/{quiz_id}/submit")
 def submit_quiz_answer(
-    quiz_id: int, 
-    submission: schemas.QuizSubmission, 
-    db: Session = Depends(get_db), 
-    current_user: int = Depends(get_current_user)
+    quiz_id: int,
+    submission: schemas.QuizSubmission,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
 ):
-    
-    
     quiz = db.query(models.Quiz).filter(models.Quiz.id == quiz_id).first()
-    
     if not quiz:
         raise HTTPException(status_code=404, detail="Quiz not found")
 
-    
     is_correct = submission.student_answer.upper() == quiz.correct_answer.upper()
-
-    
     if is_correct:
         return {"status": "success", "message": "Correct! Great job.", "correct": True}
-    else:
-        return {"status": "failed", "message": f"Incorrect. The right answer was {quiz.correct_answer}.", "correct": False}
+    return {
+        "status": "failed",
+        "message": f"Incorrect. The right answer was {quiz.correct_answer}.",
+        "correct": False,
+    }
 
 
 @router.post("/sections/{section_id}/submit-quiz")
 def submit_section_quiz(
-    section_id: int, 
-    submission: schemas.SectionQuizSubmission, 
-    db: Session = Depends(get_db), 
-    current_user: int = Depends(get_current_user)
+    section_id: int,
+    submission: schemas.SectionQuizSubmission,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
 ):
-    
     questions = db.query(models.Quiz).filter(models.Quiz.section_id == section_id).all()
-    
     if not questions:
         raise HTTPException(status_code=404, detail="No questions found for this section")
 
-    
     answer_key = {q.id: q.correct_answer.upper() for q in questions}
-    
-    
     correct_count = 0
-    
+
     for item in submission.answers:
         correct_ans = answer_key.get(item.quiz_id)
-        
         if correct_ans and item.student_answer.upper() == correct_ans:
             correct_count += 1
 
-    
     total_questions = len(questions)
-    
     final_percentage = int((correct_count / total_questions) * 100)
 
-    
     new_grade = models.SectionGrade(
         user_id=current_user,
         section_id=section_id,
-        score=final_percentage
+        score=final_percentage,
     )
     db.add(new_grade)
     db.commit()
     db.refresh(new_grade)
 
-    
     return {
-        "status": "success", 
-        "message": f"You got {correct_count} out of {total_questions} correct.", 
-        "score_percentage": final_percentage
+        "status": "success",
+        "message": f"You got {correct_count} out of {total_questions} correct.",
+        "score_percentage": final_percentage,
     }

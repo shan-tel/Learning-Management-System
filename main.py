@@ -9,7 +9,6 @@ from authentication.router import router as auth_router
 
 
 
-
 Base.metadata.create_all(bind = engine)
 
 app = FastAPI( title ="Medemy Backend")
