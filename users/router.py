@@ -29,7 +29,13 @@ def register_user(user_data: schemas.UserCreate, db:Session = Depends(get_db)):
    
     db_user = db.query(models.User).filter(models.User.email == user_data.email).first()
     if db_user:
-        raise HTTPException(status_code = 400, detail = "Email already registered")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "field": "email",
+                "message": "You are already registered. Please log in.",
+            },
+        )
 
     new_user = models.User(
     username = user_data.username,
@@ -110,7 +116,8 @@ def update_user(user_id: int, updated_user: schemas.UserUpdate, db: Session= Dep
         raise HTTPException(status_code= 404, detail= "User not found")
 
     update_data = updated_user.model_dump(exclude_unset=True, exclude_none=True)
-
+    if "role" in update_data and requesting_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only admins can change roles")
     user_query.update(update_data, synchronize_session= False)
     db.commit()
     db.refresh(db_user)
@@ -141,7 +148,12 @@ def complete_instructor_onboarding(
     official_title: str = Form(...),
     profile_picture: UploadFile = File(None),
     db: Session = Depends(get_db),
+    current_user_id: int = Depends(get_current_user),
 ):
+    if current_user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to modify this profile")
+
+    
     db_user = db.query(models.User).filter(models.User.id == user_id).first()
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")

@@ -18,7 +18,8 @@ class UserCreate(UserBase):
 
 class UserResponse(UserBase):
     id: int  
-    
+    official_title: Optional[str] = None     
+    profile_picture: Optional[str] = None 
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -26,7 +27,7 @@ class UserUpdate(BaseModel):
     username: str | None = None
     email: EmailStr | None = None
     full_name: str | None = None
-    role: RoleEnum | None = None
+    
 
 
 class TokenResponse(BaseModel):

@@ -7,7 +7,42 @@ from authentication.oauth2 import get_current_user
 from users import models as user_models
 
 router = APIRouter(prefix="/courses", tags=["Courses"])
+def _require_instructor(db: Session, current_user: int):
+    user = db.query(user_models.User).filter(user_models.User.id == current_user).first()
+    if not user or user.role not in ("instructor", "teacher"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only instructors can do this.",
+        )
+    return user
 
+
+def _get_owned_course(db: Session, course_id: int, user):
+    course = db.query(models.Course).filter(models.Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+    if course.instructor_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage your own courses.",
+        )
+    return course
+
+
+def _course_summary(db: Session, course):
+    enrolled_count = (
+        db.query(models.Enrollment).filter(models.Enrollment.course_id == course.id).count()
+    )
+    return {
+        "id": course.id,
+        "title": course.title,
+        "description": course.description,
+        "image_url": course.image_url,
+        "pass_mark": course.pass_mark,
+        "total_marks": course.total_marks,
+        "sections_count": len(course.sections_data) if course.sections_data else 0,
+        "enrolled_count": enrolled_count,
+    }
 
 @router.post("/full", status_code=status.HTTP_201_CREATED)
 def create_full_course(
@@ -152,7 +187,8 @@ def create_section(
     course = db.query(models.Course).filter(models.Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
-
+    if course.instructor_id != current_user:                      
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only add sections to your own courses.")
     new_section = models.Section(
         title=section.title,
         content=section.content,
@@ -174,6 +210,9 @@ def create_quiz(
     section = db.query(models.Section).filter(models.Section.id == section_id).first()
     if not section:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Section not found")
+    parent_course = db.query(models.Course).filter(models.Course.id == section.course_id).first()   # <-- add these 3 lines
+    if not parent_course or parent_course.instructor_id != current_user:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only add quizzes to your own courses.")
 
     new_quiz = models.Quiz(
         question_text=quiz.question_text,
@@ -431,3 +470,124 @@ def submit_section_quiz(
         "message": f"You got {correct_count} out of {total_questions} correct.",
         "score_percentage": final_percentage,
     }
+
+@router.get("/{course_id}/edit")
+def get_course_for_editing(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    user = _require_instructor(db, current_user)
+    course = _get_owned_course(db, course_id, user)
+
+    def question(q):
+        try:
+            correct = int(q.get("correct_answer", 0))
+        except (TypeError, ValueError):
+            correct = 0
+        return {
+            "question_text": q.get("question_text", ""),
+            "options": q.get("options", ["", "", "", ""]),
+            "correct_answer": correct,
+            "marks": q.get("marks", 5),
+        }
+
+    return {
+        "id": course.id,
+        "title": course.title,
+        "description": course.description,
+        "image_url": course.image_url,
+        "pass_mark": course.pass_mark if course.pass_mark is not None else 50,
+        "total_marks": course.total_marks if course.total_marks is not None else 0,
+        "sections": [
+            {
+                "title": sec.get("title", ""),
+                "content": sec.get("content", ""),
+                "quiz": [question(q) for q in sec.get("quiz", [])],
+            }
+            for sec in (course.sections_data or [])
+        ],
+        "course_quiz": [question(q) for q in (course.course_quiz or [])],
+    }
+
+
+@router.put("/{course_id}")
+def update_course(
+    course_id: int,
+    course: schemas.FullCourseCreate,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    user = _require_instructor(db, current_user)
+    db_course = _get_owned_course(db, course_id, user)
+
+    db_course.title = course.title
+    db_course.description = course.description
+    db_course.image_url = course.image_url
+    db_course.pass_mark = course.pass_mark
+    db_course.total_marks = course.total_marks
+    db_course.sections_data = [s.model_dump() for s in course.sections]
+    db_course.course_quiz = [q.model_dump() for q in course.course_quiz]
+
+    db.commit()
+    db.refresh(db_course)
+    return _course_summary(db, db_course)
+
+
+@router.delete("/{course_id}")
+def delete_course(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    user = _require_instructor(db, current_user)
+    db_course = _get_owned_course(db, course_id, user)
+
+    db.query(models.Enrollment).filter(models.Enrollment.course_id == course_id).delete(
+        synchronize_session=False
+    )
+
+    section_ids = [
+        row[0]
+        for row in db.query(models.Section.id).filter(models.Section.course_id == course_id).all()
+    ]
+    if section_ids:
+        db.query(models.SectionGrade).filter(
+            models.SectionGrade.section_id.in_(section_ids)
+        ).delete(synchronize_session=False)
+        db.query(models.Quiz).filter(models.Quiz.section_id.in_(section_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(models.Section).filter(models.Section.id.in_(section_ids)).delete(
+            synchronize_session=False
+        )
+
+    db.delete(db_course)
+    db.commit()
+    return {"message": f"Course {course_id} deleted successfully"}
+
+
+@router.get("/{course_id}/students")
+def get_course_students(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    user = _require_instructor(db, current_user)
+    _get_owned_course(db, course_id, user)
+
+    students = (
+        db.query(user_models.User)
+        .join(models.Enrollment, models.Enrollment.user_id == user_models.User.id)
+        .filter(models.Enrollment.course_id == course_id)
+        .all()
+    )
+    return [
+        {
+            "id": s.id,
+            "full_name": s.full_name,
+            "username": s.username,
+            "profile_picture": getattr(s, "profile_picture", None),
+        }
+        for s in students
+    ]
