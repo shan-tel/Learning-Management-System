@@ -6,6 +6,7 @@ from login import router as login_router
 from courses import router as courses_router
 from fastapi.middleware.cors import CORSMiddleware
 from authentication.router import router as auth_router
+from admin.router import router as admin_router
 
 
 
@@ -34,6 +35,7 @@ app.include_router(users_router)
 app.include_router(login_router.router)
 app.include_router(courses_router.router)
 app.include_router(auth_router)
+app.include_router(admin_router)
 @app.get("/")
 def read_root():
     return{"message" : "Welcome to the School API! The datebase is connected."}
