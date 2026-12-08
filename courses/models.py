@@ -1,7 +1,6 @@
 from sqlalchemy.orm import relationship
 from database import Base 
-from sqlalchemy import Column, Integer, String, ForeignKey, JSON, Text
-
+from sqlalchemy import Column, Integer, String, ForeignKey, JSON, Text, Boolean, DateTime, UniqueConstraint, func
 
 class Course(Base):
     __tablename__ = "courses"
@@ -75,3 +74,16 @@ class SectionGrade(Base):
     
     
     score = Column(Integer, nullable=False)
+
+
+class CourseProgress(Base):
+    __tablename__ = "course_progress"
+    __table_args__ = (UniqueConstraint("user_id", "course_id", name="uq_progress_user_course"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    course_id = Column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False)
+    completed_sections = Column(JSON, default=list)
+    best_percentage = Column(Integer, default=0)
+    passed = Column(Boolean, default=False)
+    last_activity = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

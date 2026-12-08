@@ -5,6 +5,7 @@ from database import get_db
 from . import models, schemas
 from authentication.oauth2 import get_current_user
 from users import models as user_models
+from sqlalchemy import and_
 
 router = APIRouter(prefix="/courses", tags=["Courses"])
 def _require_instructor(db: Session, current_user: int):
@@ -44,6 +45,32 @@ def _course_summary(db: Session, course):
         "enrolled_count": enrolled_count,
     }
 
+def _is_enrolled(db, user_id, course_id):
+    return (
+        db.query(models.Enrollment)
+        .filter(models.Enrollment.user_id == user_id, models.Enrollment.course_id == course_id)
+        .first()
+        is not None
+    )
+
+
+def _get_progress(db, user_id, course_id):
+    return (
+        db.query(models.CourseProgress)
+        .filter(models.CourseProgress.user_id == user_id, models.CourseProgress.course_id == course_id)
+        .first()
+    )
+
+
+def _get_or_create_progress(db, user_id, course_id):
+    progress = _get_progress(db, user_id, course_id)
+    if not progress:
+        progress = models.CourseProgress(
+            user_id=user_id, course_id=course_id, completed_sections=[], best_percentage=0, passed=False
+        )
+        db.add(progress)
+        db.flush()
+    return progress
 @router.post("/full", status_code=status.HTTP_201_CREATED)
 def create_full_course(
     course: schemas.FullCourseCreate,
@@ -132,6 +159,47 @@ def get_my_enrolled_courses(
     )
     return enrolled_courses
 
+@router.get("/my-progress")
+def get_my_progress(
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    rows = (
+        db.query(models.Course, user_models.User, models.CourseProgress)
+        .join(models.Enrollment, models.Enrollment.course_id == models.Course.id)
+        .join(user_models.User, user_models.User.id == models.Course.instructor_id)
+        .outerjoin(
+            models.CourseProgress,
+            and_(
+                models.CourseProgress.course_id == models.Course.id,
+                models.CourseProgress.user_id == current_user,
+            ),
+        )
+        .filter(models.Enrollment.user_id == current_user)
+        .order_by(models.Enrollment.id.desc())
+        .all()
+    )
+    result = []
+    for course, instructor, progress in rows:
+        total = len(course.sections_data) if course.sections_data else 0
+        done = [i for i in (progress.completed_sections or []) if i < total] if progress else []
+        result.append(
+            {
+                "id": course.id,
+                "title": course.title,
+                "description": course.description,
+                "image_url": course.image_url,
+                "instructor_id": instructor.id,
+                "instructor_name": instructor.full_name,
+                "sections_count": total,
+                "completed_count": len(done),
+                "percent": round(len(done) / total * 100) if total else 0,
+                "best_percentage": progress.best_percentage if progress else 0,
+                "passed": bool(progress.passed) if progress else False,
+                "last_activity": progress.last_activity.isoformat() if progress and progress.last_activity else None,
+            }
+        )
+    return result
 
 @router.get("/instructor-courses")
 def get_instructor_courses(
@@ -367,6 +435,11 @@ def grade_course_assessment(
     percentage = round((earned_marks / total_possible) * 100) if total_possible > 0 else 100
     pass_mark = course.pass_mark if course.pass_mark is not None else 50
     passed = percentage >= pass_mark
+    if _is_enrolled(db, current_user, course_id):
+        progress = _get_or_create_progress(db, current_user, course_id)
+        progress.best_percentage = max(progress.best_percentage or 0, percentage)
+        progress.passed = bool(progress.passed) or passed
+        db.commit()
 
     return {
         "earned_marks": earned_marks,
@@ -591,3 +664,42 @@ def get_course_students(
         }
         for s in students
     ]
+
+@router.get("/{course_id}/progress")
+def get_course_progress(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    enrolled = _is_enrolled(db, current_user, course_id)
+    progress = _get_progress(db, current_user, course_id) if enrolled else None
+    return {
+        "enrolled": enrolled,
+        "completed_sections": list(progress.completed_sections or []) if progress else [],
+        "best_percentage": progress.best_percentage if progress else 0,
+        "passed": bool(progress.passed) if progress else False,
+    }
+
+
+@router.post("/{course_id}/sections/{section_index}/complete")
+def mark_section_complete(
+    course_id: int,
+    section_index: int,
+    db: Session = Depends(get_db),
+    current_user: int = Depends(get_current_user),
+):
+    course = db.query(models.Course).filter(models.Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+    total = len(course.sections_data) if course.sections_data else 0
+    if section_index < 0 or section_index >= total:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Section not found")
+    if not _is_enrolled(db, current_user, course_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Enroll in this course first.")
+
+    progress = _get_or_create_progress(db, current_user, course_id)
+    done = set(progress.completed_sections or [])
+    done.add(section_index)
+    progress.completed_sections = sorted(done)   # assign a NEW list so SQLAlchemy sees the change
+    db.commit()
+    return {"completed_sections": progress.completed_sections}

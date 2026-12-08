@@ -26,7 +26,11 @@ router = APIRouter(prefix = "/users", tags =["Users"])
 @router.post("/register", response_model = schemas.UserResponse)
 def register_user(user_data: schemas.UserCreate, db:Session = Depends(get_db)):
     print(f"Received user: {user_data.username}")
-   
+    if user_data.role.value not in ("student", "teacher"):
+         raise HTTPException(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Admin accounts cannot be created through registration.",
+    )
     db_user = db.query(models.User).filter(models.User.email == user_data.email).first()
     if db_user:
         raise HTTPException(
@@ -116,6 +120,7 @@ def update_user(user_id: int, updated_user: schemas.UserUpdate, db: Session= Dep
         raise HTTPException(status_code= 404, detail= "User not found")
 
     update_data = updated_user.model_dump(exclude_unset=True, exclude_none=True)
+    
     if "role" in update_data and requesting_user.role != "admin":
         raise HTTPException(status_code=403, detail="Only admins can change roles")
     user_query.update(update_data, synchronize_session= False)
